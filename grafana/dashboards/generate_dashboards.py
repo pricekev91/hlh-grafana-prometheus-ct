@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""Generate the llama.cpp engine dashboards (v100/egpu + igpu).
+"""Generate the engine dashboards (llama.cpp v100/egpu + igpu, Strata v100).
 
 One parameterized build; profiles differ by instance label, model tier
 pricing, and power estimates. Classic gridPos schema (Grafana 11.5.2),
 DGX Spark layout + NVIDIA theme.
 
 Usage:
-    python3 generate_dashboards.py            # write both JSONs next to this file
-    python3 generate_dashboards.py out.json   # write just the egpu profile
+    python3 generate_dashboards.py            # write all profile JSONs next to this file
+    python3 generate_dashboards.py out.json   # write just one profile (name-matched)
 
 Profiles are the single source of truth for the cost strip and power
 math — edit PRICING / POWER there when you get Kill-A-Watt numbers.
+
+Strata note: the engine exposes llama-server-compatible `llamacpp:*` names
+at /metrics/prometheus (job `strata`), so the cost strip / token / throughput
+panels are the SAME queries as the llama.cpp dashboards. The second scrape
+(job `strata-vllm`, /metrics?format=prometheus) adds vllm:* histograms and
+strata:* engine/GPU/RAM telemetry used by the extra rows.
 """
 import json, sys
 
@@ -44,6 +50,16 @@ PROFILES = {
         "pricing": {"in_low": 0.10, "in_high": 0.25, "out_low": 0.70, "out_high": 1.50},
         "power": {"busy_w": 250, "idle_w": 35, "note": "HX 370 iGPU (placeholder ~250W busy / ~35W idle - confirm with Kill-A-Watt)"},
         "tags": ["llama.cpp", "igpu", "qwen3.6-35b-a3b", "hlh", "prometheus", "nvidia-theme", "speculative-decoding", "cost"],
+    },
+    "strata": {
+        "instance": "hlh-ai-engine-strata",
+        "title": "hlh-ai-engine-strata (v100 \u00b7 Qwen3.8-Flash-Next IQ3_S)",
+        "uid": "hlh-ai-engine-strata",
+        "host_ip": "192.168.1.15",
+        "model": "Qwen3.8-Flash-Next-IQ3_S",
+        "pricing": {"in_low": 0.30, "in_high": 0.50, "out_low": 2.00, "out_high": 3.00},
+        "power": {"busy_w": 350, "idle_w": 50, "note": "V100 + HX 370 (~320-380W busy / ~40-60W idle, VRM/fans/RAM/SSD incl.)"},
+        "tags": ["strata", "v100", "qwen3.8-flash-next", "hlh", "prometheus", "nvidia-theme", "speculative-decoding", "cost", "moe"],
     },
 }
 RATE = 0.151  # $/kWh
@@ -416,18 +432,320 @@ def build(profile_name):
         "panels": panels,
     }
 
+def build_strata(profile_name):
+    """Strata engine dashboard. Rows 0-3 mirror the llama.cpp layout: the engine
+    exposes the same llamacpp:* names at /metrics/prometheus (job `strata`), so
+    those queries carry over 1:1. Rows 4-7 use the second scrape (job
+    `strata-vllm`): strata:* engine/GPU/RAM telemetry, vllm:* prefix-cache
+    counters and TTFT/ITL/E2E histograms. Panels llama.cpp-only metrics back
+    (n_tokens_max, n_decode_total, spec per-position) are replaced with
+    Strata-native equivalents."""
+    P = PROFILES[profile_name]
+    INST = f'instance="{P["instance"]}"'
+    P_BUSY, P_IDLE = P["power"]["busy_w"], P["power"]["idle_w"]
+    PR = P["pricing"]
+    panels = []
+
+    # ---------- Row 0: cost strip (4 x w6) — identical math to llama.cpp ----------
+    inp = f"sum(increase(llamacpp:prompt_tokens_total{{{INST}}}[$__range])) + sum(increase(llamacpp:prompt_tokens_cached_total{{{INST}}}[$__range]))"
+    out = f"sum(increase(llamacpp:tokens_predicted_total{{{INST}}}[$__range]))"
+    panels.append(cost_stat(1, f"CLOUD \u00b7 LOW (${PR['in_low']:.2f} in / ${PR['out_low']:.2f} out)", 0,
+        f"(({inp}) * {PR['in_low']} + ({out}) * {PR['out_low']}) / 1000000", XLGREEN, "cloud low",
+        f"What this range would cost on a low-tier {P['model']} host: "
+        f"${PR['in_low']:.2f} input / ${PR['out_low']:.2f} output per 1M tokens. Input = prompt + cached tokens.", w=6))
+    panels.append(cost_stat(2, f"CLOUD \u00b7 HIGH (${PR['in_high']:.2f} in / ${PR['out_high']:.2f} out)", 6,
+        f"(({inp}) * {PR['in_high']} + ({out}) * {PR['out_high']}) / 1000000", AMBER, "cloud high",
+        f"What this range would cost at the high end of {P['model']} pricing: "
+        f"${PR['in_high']:.2f} input / ${PR['out_high']:.2f} output per 1M tokens.", w=6))
+
+    BUSY_S = (f"((sum(increase(llamacpp:prompt_seconds_total{{{INST}}}[$__range])) or vector(0))"
+              f" + (sum(increase(llamacpp:tokens_predicted_seconds_total{{{INST}}}[$__range])) or vector(0)))")
+    ENERGY_W = f"(clamp(({BUSY_S}) / $__range_s, 0, 1) * {P_BUSY} + (1 - clamp(({BUSY_S}) / $__range_s, 0, 1)) * {P_IDLE})"
+
+    panels.append({
+        "id": 3, "title": "LOCAL POWER \u00b7 DUTY-WEIGHTED (avg W)", "type": "stat", "datasource": ds(),
+        "gridPos": {"h": 3, "w": 6, "x": 12, "y": 0},
+        "fieldConfig": {"defaults": stat_defaults(GREEN, "watt", decimals=0), "overrides": []},
+        "options": {"colorMode": "value", "graphMode": "none", "justifyMode": "center",
+                    "orientation": "horizontal", "percentChangeColorMode": "standard",
+                    "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False},
+                    "showPercentChange": False, "textMode": "value_and_name", "wideLayout": True},
+        "targets": [q(ENERGY_W, "avg W", "A")],
+        "description": (f"Duty-weighted average system draw over the range: ~{P_BUSY}W busy / ~{P_IDLE}W idle "
+                        f"({P['power']['note']}). Idle always shows the ~{P_IDLE}W floor; "
+                        f"blended by the engine's actual busy fraction (prompt + generation timers)."),
+        "pluginVersion": "11.5.2",
+    })
+    panels.append({
+        "id": 33, "title": "LOCAL ENERGY COST ($)", "type": "stat", "datasource": ds(),
+        "gridPos": {"h": 3, "w": 6, "x": 18, "y": 0},
+        "fieldConfig": {"defaults": stat_defaults(GREEN, "currencyUSD", decimals=2), "overrides": []},
+        "options": {"colorMode": "value", "graphMode": "none", "justifyMode": "center",
+                    "orientation": "horizontal", "percentChangeColorMode": "standard",
+                    "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False},
+                    "showPercentChange": False, "textMode": "value_and_name", "wideLayout": True},
+        "targets": [q(f"(({ENERGY_W}) / 1000) * ($__range_s / 3600) * {RATE}", "cost $", "A")],
+        "description": (f"Electricity for the selected range at ${RATE}/kWh, using the duty-weighted "
+                        f"average draw shown beside it."),
+        "pluginVersion": "11.5.2",
+    })
+
+    # ---------- Row 1: range tokens (6 x w4) — identical to llama.cpp ----------
+    panels.append(range_stat(4, "TOTAL TOKENS (RANGE)", 0, 4,
+        f"({inp}) + ({out})", "total", GREEN, "short",
+        "Prompt + cached + output tokens in the selected range."))
+    panels.append(range_stat(5, "INPUT TOKENS (RANGE)", 4, 4, inp, "input", LGREEN, "short",
+        "Billable input: prompt + cached tokens in range."))
+    panels.append(range_stat(6, "CACHED TOKENS (RANGE)", 8, 4,
+        f"sum(increase(llamacpp:prompt_tokens_cached_total{{{INST}}}[$__range]))", "cached", XLGREEN, "short",
+        "Prompt tokens reused from the conversation cache (free compute, still counted as input for cloud comparison)."))
+    panels.append(range_stat(7, "OUTPUT TOKENS (RANGE)", 12, 4, out, "output", GREEN, "short",
+        "Generated tokens in range."))
+    panels.append(range_stat(8, "TOTAL TOKENS / SEC", 16, 4,
+        f"sum(rate(llamacpp:prompt_tokens_total{{{INST}}}[$__rate_interval])) + sum(rate(llamacpp:prompt_tokens_cached_total{{{INST}}}[$__rate_interval])) + sum(rate(llamacpp:tokens_predicted_total{{{INST}}}[$__rate_interval]))",
+        "tokens/sec", GREEN, "tps"))
+    panels.append(range_stat(9, "OUTPUT TOKENS / SEC", 20, 4,
+        f"sum(rate(llamacpp:tokens_predicted_total{{{INST}}}[$__rate_interval]))", "output/sec", GREEN, "tps"))
+
+    # ---------- Row 2: gauges + live state + PEAK speed (6 x w4, h=5) ----------
+    panels.append(gauge(10, "CACHE HIT RATE", 0, 4,
+        f"(100 * sum(rate(llamacpp:prompt_tokens_cached_total{{{INST}}}[5m])) / clamp_min(sum(rate(llamacpp:prompt_tokens_total{{{INST}}}[5m])) + sum(rate(llamacpp:prompt_tokens_cached_total{{{INST}}}[5m])), 0.0001))",
+        "hit %", thresholds=[{"color": GREEN, "value": 0}],
+        desc="Share of input tokens served from cache over the last 5m (rate-based)."))
+    panels.append(gauge(11, "SPEC DECODE ACCEPTANCE", 4, 4,
+        f"100 * sum(rate(strata:drafts_accepted_total{{{INST}}}[5m])) / clamp_min(sum(rate(strata:drafts_offered_total{{{INST}}}[5m])), 0.0001)",
+        "accept %", thresholds=[{"color": GREEN, "value": 0}],
+        desc="MTP draft tokens accepted / offered over the last 5m (strata:drafts_*)."))
+    panels.append(multistat(12, "REQUESTS PROCESSING / DEFERRED", 8, 4,
+        [q(f"sum(llamacpp:requests_processing{{{INST}}})", "processing", "A"),
+         q(f"sum(llamacpp:requests_deferred{{{INST}}})", "deferred", "B")],
+        unit="none", desc="Live slot activity on the engine."))
+    panels.append(multistat(13, "MAX CONTEXT", 12, 4,
+        [q(f"max(strata:engine_max_context{{{INST}}})", "context", "A")],
+        unit="none", desc="Engine context window (128K). Strata has no n_tokens_max high-water metric."))
+    panels.append(multistat(32, "MAX OUTPUT TOK/S (PEAK)", 16, 4,
+        [q(f"max_over_time((sum(rate(llamacpp:tokens_predicted_total{{{INST}}}[1m])))[$__range:1m])",
+           "peak out t/s", "A")],
+        unit="tps",
+        desc="Highest output tok/s reached over the selected range (peak of the 1m rate)."))
+    panels.append(multistat(14, "LIVE SPEED / QUEUE", 20, 4,
+        [q(f"max(strata:live_tok_s{{{INST}}})", "decode t/s", "A"),
+         q(f"max(strata:last_decode_tok_s{{{INST}}})", "last req t/s", "B"),
+         q(f"sum(vllm:num_requests_running{{{INST}}})", "running", "C"),
+         q(f"sum(vllm:num_requests_waiting{{{INST}}})", "waiting", "D")],
+        unit="short", desc="Engine's own live decode rate, last finished request's decode rate, and queue depth."))
+
+    # ---------- Row 3: throughput (2 x w12) — identical to llama.cpp ----------
+    panels.append(ts(15, "TOKEN THROUGHPUT OVER TIME", 0, 12,
+        [q(f"sum(rate(llamacpp:prompt_tokens_total{{{INST}}}[5m]))", "prompt t/s", "A"),
+         q(f"sum(rate(llamacpp:prompt_tokens_cached_total{{{INST}}}[5m]))", "cached t/s", "B"),
+         q(f"sum(rate(llamacpp:tokens_predicted_total{{{INST}}}[5m]))", "output t/s", "C"),
+         q(f"sum(rate(llamacpp:prompt_tokens_total{{{INST}}}[5m])) + sum(rate(llamacpp:prompt_tokens_cached_total{{{INST}}}[5m])) + sum(rate(llamacpp:tokens_predicted_total{{{INST}}}[5m]))", "total t/s", "D")],
+        unit="tps",
+        overrides=[color_override("prompt t/s", LGREEN),
+                   color_override("cached t/s", XLGREEN),
+                   color_override("output t/s", GREEN),
+                   color_override("total t/s", AMBER)]))
+    panels.append(ts(16, "PROMPT vs GENERATION TIME", 12, 12,
+        [q(f"sum(rate(llamacpp:prompt_seconds_total{{{INST}}}[5m]))", "prompt s/s", "A"),
+         q(f"sum(rate(llamacpp:tokens_predicted_seconds_total{{{INST}}}[5m]))", "generation s/s", "B"),
+         q(f"sum(rate(llamacpp:prompt_seconds_total{{{INST}}}[5m])) + sum(rate(llamacpp:tokens_predicted_seconds_total{{{INST}}}[5m]))", "total s/s", "C")],
+        unit="s",
+        overrides=[color_override("prompt s/s", LGREEN),
+                   color_override("generation s/s", GREEN),
+                   color_override("total s/s", AMBER)],
+        desc="Wall-clock seconds per second spent on prompt processing vs generation (>1 = busy)."))
+
+    # ---------- Row 4: spec decode + cache effectiveness + activity (3 x w8) ----------
+    panels.append(ts(17, "SPEC DRAFTS & ACCEPTED", 0, 8,
+        [q(f"sum(rate(strata:drafts_offered_total{{{INST}}}[5m]))", "draft tokens/s", "A"),
+         q(f"sum(rate(strata:drafts_accepted_total{{{INST}}}[5m]))", "accepted/s", "C")],
+        unit="tps", y=20, h=7,
+        overrides=[color_override("draft tokens/s", AMBER2),
+                   color_override("accepted/s", GREEN)],
+        desc="MTP draft tokens offered vs accepted (strata:drafts_*; no per-step counter)."))
+    panels.append(ts(18, "CACHE EFFECTIVENESS", 8, 8,
+        [q(f"100 * max(strata:last_hit_rate{{{INST}}})", "expert hit % (last req)", "A"),
+         q(f"100 * sum(rate(vllm:prefix_cache_hits_total{{{INST}}}[5m])) / clamp_min(sum(rate(vllm:prefix_cache_queries_total{{{INST}}}[5m])), 0.0001)",
+           "prefix hit %", "B")],
+        unit="percent", y=20, h=7,
+        overrides=[color_override("expert hit % (last req)", GREEN),
+                   color_override("prefix hit %", XLGREEN)],
+        desc="Expert-cache hit rate of the last finished request (the decode lever on this card) vs prompt prefix-cache hit share (5m rate)."))
+    panels.append(ts(19, "ENGINE ACTIVITY", 16, 8,
+        [q(f"sum(rate(vllm:request_success_total{{{INST}}}[5m]))", "req/s", "A"),
+         q(f"max(strata:live_prefill_tok_s_mean{{{INST}}})", "prefill t/s (live)", "B"),
+         q(f"max(strata:live_prompt_read{{{INST}}})", "prompt read (live)", "C")],
+        unit="short", y=20, h=7,
+        overrides=[color_override("req/s", GREEN),
+                   color_override("prefill t/s (live)", LGREEN),
+                   color_override("prompt read (live)", AMBER)],
+        desc="Finished-request rate and the running request's prefill speed / prompt progress."))
+
+    # ---------- Row 5: engine telemetry gauges (6 x w4, h=5) — strata-vllm job ----------
+    panels.append(gauge(40, "GPU UTIL", 0, 4,
+        f"max(strata:gpu_util{{{INST}}})", "util %", y=27, h=5,
+        desc="V100 utilization sampled by the engine (serve/telemetry.py)."))
+    panels.append(gauge(41, "GPU VRAM USED", 4, 4,
+        f"100 * max(strata:gpu_mem_used_bytes{{{INST}}}) / max(strata:gpu_mem_total_bytes{{{INST}}})",
+        "vram %", y=27, h=5,
+        desc="VRAM fill on the 32 GB card: hot experts + dense + KV + vision encoder."))
+    panels.append(gauge(42, "GPU TEMP", 8, 4,
+        f"max(strata:gpu_temp_celsius{{{INST}}})", "temp \u00b0C", unit="celsius",
+        thresholds=[{"color": GREEN, "value": 0}, {"color": AMBER, "value": 75}, {"color": RED, "value": 85}],
+        y=27, h=5, desc="V100 core temperature."))
+    panels.append(multistat(43, "GPU POWER", 12, 4,
+        [q(f"max(strata:gpu_power_watts{{{INST}}})", "W", "A")],
+        color=GREEN, unit="watt", y=27, h=5, desc="Board power draw of the V100 alone (system strip above is duty-weighted)."))
+    panels.append(multistat(44, "CT RAM USED / TOTAL", 16, 4,
+        [q(f"max(strata:ram_used_bytes{{{INST}}})", "used", "A"),
+         q(f"max(strata:ram_total_bytes{{{INST}}})", "total", "B")],
+        unit="bytes", y=27, h=5,
+        desc="LXC 115 RAM: pinned expert complement (~26.7 GiB) + mmap page cache. The 55 GB sizing headroom."))
+    panels.append(gauge(45, "CONTEXT PRESSURE", 20, 4,
+        f"100 * max(vllm:kv_cache_usage_perc{{{INST}}})", "kv %", y=27, h=5,
+        desc="Running request's share of the 128K context (int8 KV)."))
+
+    # ---------- Row 6: engine telemetry timeseries (3 x w8, h=7) ----------
+    panels.append(ts(46, "GPU: UTIL & POWER", 0, 8,
+        [q(f"max(strata:gpu_util{{{INST}}})", "util %", "A"),
+         q(f"max(strata:gpu_power_watts{{{INST}}})", "power W", "B")],
+        unit="percent", y=32, h=7,
+        overrides=[color_override("util %", GREEN),
+                   color_override("power W", AMBER),
+                   {"matcher": {"id": "byName", "options": "power W"},
+                    "properties": [{"id": "unit", "value": "watt"},
+                                   {"id": "custom.axisPlacement", "value": "right"}]}]))
+    panels.append(ts(47, "CT RAM: USED / TOTAL", 8, 8,
+        [q(f"max(strata:ram_used_bytes{{{INST}}})", "used", "A"),
+         q(f"max(strata:ram_total_bytes{{{INST}}})", "total", "B")],
+        unit="bytes", y=32, h=7,
+        overrides=[color_override("used", GREEN), color_override("total", XLGREEN)],
+        desc="Watch used vs total: near-total means the mmap expert cache is thrashing (README RAM sizing)."))
+    panels.append(ts(48, "DECODE SPEED (ENGINE-SAMPLED)", 16, 8,
+        [q(f"max(strata:live_tok_s{{{INST}}})", "live t/s", "A"),
+         q(f"max(strata:last_decode_tok_s{{{INST}}})", "last req t/s", "B")],
+        unit="tps", y=32, h=7,
+        overrides=[color_override("live t/s", GREEN), color_override("last req t/s", LGREEN)],
+        desc="Decode rate as the engine itself measures it (live window / last finished request)."))
+
+    # ---------- Row 7: latency percentiles from vllm histograms (3 x w8, h=7) ----------
+    def pctile(metric, q_, legend, refId):
+        return q(f"histogram_quantile({q_}, sum(rate({metric}{{{INST}}}[5m])) by (le))", legend, refId)
+    panels.append(ts(49, "TIME TO FIRST TOKEN (P50 / P95)", 0, 8,
+        [pctile("vllm:time_to_first_token_seconds_bucket", 0.50, "p50", "A"),
+         pctile("vllm:time_to_first_token_seconds_bucket", 0.95, "p95", "B")],
+        unit="s", y=39, h=7,
+        overrides=[color_override("p50", GREEN), color_override("p95", AMBER)],
+        desc="Prefill wait: dominated by cache misses on long prompts."))
+    panels.append(ts(50, "INTER-TOKEN LATENCY (P50 / P95)", 8, 8,
+        [pctile("vllm:inter_token_latency_seconds_bucket", 0.50, "p50", "A"),
+         pctile("vllm:inter_token_latency_seconds_bucket", 0.95, "p95", "B")],
+        unit="s", y=39, h=7,
+        overrides=[color_override("p50", GREEN), color_override("p95", AMBER)],
+        desc="Per-token decode latency (~1/decode tok/s)."))
+    panels.append(ts(51, "REQUEST E2E (P50 / P95)", 16, 8,
+        [pctile("vllm:e2e_request_latency_seconds_bucket", 0.50, "p50", "A"),
+         pctile("vllm:e2e_request_latency_seconds_bucket", 0.95, "p95", "B")],
+        unit="s", y=39, h=7,
+        overrides=[color_override("p50", GREEN), color_override("p95", AMBER)]))
+
+    # ---------- Rows 8-9: host (node-exporter, $host_instance) ----------
+    def H(extra=""):
+        if extra:
+            return '{instance="$host_instance", %s}' % extra
+        return '{instance="$host_instance"}'
+
+    panels.append(ts(20, "CPU: USER / SYSTEM / IOWAIT", 0, 8,
+        [q('100 * avg(rate(node_cpu_seconds_total' + H('mode="user"') + '[$__rate_interval]))', "user %", "A"),
+         q('100 * avg(rate(node_cpu_seconds_total' + H('mode="system"') + '[$__rate_interval]))', "system %", "B"),
+         q('100 * avg(rate(node_cpu_seconds_total' + H('mode="iowait"') + '[$__rate_interval]))', "iowait %", "C")],
+        unit="percent", y=46, h=7,
+        overrides=[color_override("user %", GREEN),
+                   color_override("system %", LGREEN),
+                   color_override("iowait %", RED)],
+        desc="Host: $host_instance (currently the monitor CT; add a per-engine node-exporter to re-point)."))
+    panels.append(ts(21, "MEMORY: USED / AVAILABLE / CACHE", 8, 8,
+        [q('node_memory_MemTotal_bytes' + H() + ' - node_memory_MemAvailable_bytes' + H(), "used", "A"),
+         q('node_memory_MemAvailable_bytes' + H(), "available", "B"),
+         q('node_memory_Cached_bytes' + H(), "cache", "C")],
+        unit="bytes", y=46, h=7,
+        overrides=[color_override("used", GREEN),
+                   color_override("available", LGREEN),
+                   color_override("cache", XLGREEN)]))
+    panels.append(ts(22, "NETWORK: RX / TX", 16, 8,
+        [q('sum(rate(node_network_receive_bytes_total' + H('device!~"lo|docker.*|br.*|veth.*"') + '[$__rate_interval]))', "receive", "A"),
+         q('sum(rate(node_network_transmit_bytes_total' + H('device!~"lo|docker.*|br.*|veth.*"') + '[$__rate_interval]))', "transmit", "B")],
+        unit="Bps", y=46, h=7,
+        overrides=[color_override("receive", GREEN),
+                   color_override("transmit", LGREEN)]))
+    panels.append(ts(23, "DISK: READ / WRITE BYTES", 0, 8,
+        [q('sum(rate(node_disk_read_bytes_total' + H() + '[$__rate_interval]))', "read", "A"),
+         q('sum(rate(node_disk_written_bytes_total' + H() + '[$__rate_interval]))', "write", "B")],
+        unit="Bps", y=53, h=7,
+        overrides=[color_override("read", GREEN),
+                   color_override("write", LGREEN)]))
+    panels.append(ts(24, "DISK IOPS", 8, 8,
+        [q('sum(rate(node_disk_reads_completed_total' + H() + '[$__rate_interval]))', "reads/sec", "A"),
+         q('sum(rate(node_disk_writes_completed_total' + H() + '[$__rate_interval]))', "writes/sec", "B")],
+        unit="iops", y=53, h=7,
+        overrides=[color_override("reads/sec", GREEN),
+                   color_override("writes/sec", LGREEN)]))
+    panels.append(bargauge(25, "FILESYSTEM SPACE BY MOUNT", 16, 8,
+        [q('100 * (1 - node_filesystem_avail_bytes' + H('fstype!~"tmpfs|overlay|squashfs"') + ' / node_filesystem_size_bytes' + H('fstype!~"tmpfs|overlay|squashfs"') + ')',
+           "{{mountpoint}}", "A")],
+        y=53, h=7, desc="Percent used per mount."))
+
+    return {
+        "title": P["title"],
+        "uid": P["uid"],
+        "description": (f"{P['title']} \u2014 {P['model']} on Strata ({P['host_ip']}:80, instance {P['instance']}). "
+                        f"DGX Spark layout + NVIDIA theme; cost strip = {P['model']} cloud pricing "
+                        f"(${PR['in_low']:.2f}-{PR['in_high']:.2f} in / ${PR['out_low']:.2f}-${PR['out_high']:.2f} out per M) "
+                        f"vs local power/energy (duty-weighted, ~{P_BUSY}W busy / ~{P_IDLE}W idle, ${RATE}/kWh). "
+                        f"Scrapes /metrics/prometheus (llamacpp:* names, job strata) + /metrics?format=prometheus "
+                        f"(vllm:*/strata:* telemetry, job strata-vllm). Host rows follow $host_instance "
+                        f"(currently the monitor CT). Generated by generate_dashboards.py - edit profiles there, not the JSON."),
+        "tags": P["tags"],
+        "timezone": "browser",
+        "schemaVersion": 39,
+        "version": 0,
+        "refresh": "5s",
+        "time": {"from": "now-1h", "to": "now"},
+        "timepicker": {},
+        "weekStart": "",
+        "fiscalYearStartMonth": 0,
+        "graphTooltip": 1,
+        "editable": True,
+        "preload": False,
+        "links": [],
+        "annotations": {"list": [{
+            "builtIn": 1, "datasource": {"type": "grafana", "uid": "-- Grafana --"},
+            "enable": True, "hide": True, "iconColor": GREEN,
+            "name": "Annotations & Alerts", "type": "dashboard"}]},
+        "templating": {"list": [{
+            "name": "host_instance", "label": "Host",
+            "type": "query", "query": "label_values(node_time_seconds, instance)",
+            "refresh": 2, "regex": "", "sort": 1, "group": "All",
+            "current": {"text": "hlh-docker", "value": "hlh-docker"},
+            "options": [], "hide": 0, "includeAll": False, "multi": False,
+            "allValue": None, "definition": "label_values(node_time_seconds, instance)",
+        }]},
+        "panels": panels,
+    }
+
 if __name__ == "__main__":
     import os
     outdir = os.path.dirname(os.path.abspath(__file__))
+    OUT = {"egpu": "hlh-llama.cpp-egpu.json", "igpu": "hlh-llama.cpp-igpu.json",
+           "strata": "hlh-ai-engine-strata.json"}
     if len(sys.argv) > 1:
-        paths = [sys.argv[1]]
-        profs = [None]  # caller-specified single file, write egpu unless name says igpu
-        if "igpu" in sys.argv[1]: profs = ["igpu"]
-        else: profs = ["egpu"]
+        profs = [p for p in OUT if p in sys.argv[1]] or ["egpu"]
+        paths = [sys.argv[1]] if len(profs) == 1 else [os.path.join(outdir, OUT[p]) for p in profs]
     else:
-        profs = ["egpu", "igpu"]
-        paths = [os.path.join(outdir, f"hlh-llama.cpp-{p}.json") for p in profs]
+        profs = list(OUT)
+        paths = [os.path.join(outdir, OUT[p]) for p in profs]
     for name, path in zip(profs, paths):
-        dash = build(name)
+        dash = build_strata(name) if name == "strata" else build(name)
         json.dump(dash, open(path, "w"), indent=1)
         print("wrote", path, f"({len(dash['panels'])} panels)")

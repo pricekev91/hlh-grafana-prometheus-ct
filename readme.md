@@ -1,6 +1,6 @@
 # LLM Inference Monitoring Stack
 
-Unified Prometheus + Grafana monitoring for **vLLM** and **llama.cpp** in a single instance.
+Unified Prometheus + Grafana monitoring for **llama.cpp** and **Strata** in a single instance.
 
 Track the metrics that matter for local / homelab LLM serving — throughput, latency, KV cache pressure, speculative decoding (MTP) success, and historical token usage — with a clean web dashboard.
 
@@ -20,19 +20,26 @@ Track the metrics that matter for local / homelab LLM serving — throughput, la
 ## Architecture
 
 ```
-vLLM  ──/metrics──┐
-                  ├──► Prometheus ──► Grafana (dashboards)
-llama.cpp ─/metrics─┘
+llama.cpp ──/metrics────────────────────────┐
+                                            ├──► Prometheus ──► Grafana (dashboards)
+Strata ──/metrics/prometheus────────────────┤
+       ──/metrics?format=prometheus─────────┘
 ```
 
 Both engines expose native Prometheus metrics. Prometheus scrapes them on a short interval and stores the time series. Grafana queries Prometheus and renders the visuals.
 
+Strata (192.168.1.15, LXC 115 — supersedes the v100 llama.cpp engine) is scraped twice:
+`/metrics/prometheus` emits **llama-server-compatible `llamacpp:*` names** (so the cost/token/throughput
+panels are the same queries) plus `strata:drafts_*` spec-decode counters; `/metrics?format=prometheus`
+adds `vllm:*` counters + TTFT/ITL/E2E histograms and `strata:*` engine/GPU/RAM telemetry
+(utilization, VRAM, temp, power, CT RAM, expert-cache hit rate) — no DCGM exporter needed.
+
 ## Prerequisites
 
 - Docker + Docker Compose
-- Running vLLM OpenAI-compatible server (metrics enabled by default)
 - Running llama.cpp `llama-server` started with `--metrics`
-- Network access from the monitoring host to both `/metrics` endpoints
+- Running Strata server (native `/metrics/prometheus` + `/metrics?format=prometheus`)
+- Network access from the monitoring host to the `/metrics` endpoints
 
 ## Quick Start
 
@@ -74,7 +81,7 @@ Prometheus UI will be available at `http://192.168.1.9:9090` (internal:
 
 ## Metrics Overview
 
-| Category              | vLLM                              | llama.cpp                          |
+| Category              | vLLM (retired)                    | llama.cpp                          |
 |-----------------------|-----------------------------------|------------------------------------|
 | Throughput (tok/s)    | Prompt + generation rates         | Prompt + predicted rates           |
 | Token totals          | Counters → any time window        | Counters → any time window         |
@@ -85,19 +92,24 @@ Prometheus UI will be available at `http://192.168.1.9:9090` (internal:
 
 Exact metric names differ slightly between the two engines; the dashboards (or a unified custom dashboard) normalize the view.
 
+Strata (the v100 engine since the 111→115 cutover) maps onto the same categories:
+`llamacpp:*`-compatible names for throughput/tokens/timers/slots at `/metrics/prometheus`,
+`vllm:*` names for spec-decode, prefix cache, and TTFT/ITL/E2E histograms at
+`/metrics?format=prometheus`, plus `strata:*` engine + GPU + CT-RAM telemetry gauges.
+
 ## Dashboards
 
 The llama.cpp dashboards are generated, not hand-edited:
 
 - `grafana/dashboards/generate_dashboards.py` — single source of truth for the
-  `hlh-llama.cpp-egpu` (v100 / Qwen3.8-27B) and `hlh-llama.cpp-igpu`
-  (Qwen3.6-35B-A3B) dashboards. It parameterizes the DGX Spark layout + NVIDIA
-  theme per engine: instance label, cloud-pricing tier, and power draw
+  `hlh-llama.cpp-egpu` (v100 / Qwen3.8-27B), `hlh-llama.cpp-igpu`
+  (Qwen3.6-35B-A3B), and `hlh-ai-engine-strata` (v100 / Qwen3.8-Flash-Next IQ3_S)
+  dashboards. It parameterizes the DGX Spark layout + NVIDIA theme per engine:
+  instance label, cloud-pricing tier, and power draw
   (duty-weighted busy/idle watts). Edit the `PROFILES` dict there, re-run the
   script, and re-copy the JSONs into the CT — do not hand-edit the JSON.
-- `hlh-llama.cpp-egpu.json` / `hlh-llama.cpp-igpu.json` — generated output.
-  Provisioned automatically by Grafana (file provider, 10 s interval).
-- `hlh-vllm-igpu.json` — vLLM dashboard.
+- `hlh-llama.cpp-egpu.json` / `hlh-llama.cpp-igpu.json` / `hlh-ai-engine-strata.json`
+  — generated output. Provisioned automatically by Grafana (file provider, 10 s interval).
 
 To update pricing or power figures after measuring with a Kill-A-Watt, change
 the `power` / `pricing` values in `generate_dashboards.py` and regenerate.
