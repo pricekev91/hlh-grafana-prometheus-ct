@@ -113,6 +113,13 @@ The llama.cpp dashboards are generated, not hand-edited:
 
 To update pricing or power figures after measuring with a Kill-A-Watt, change
 the `power` / `pricing` values in `generate_dashboards.py` and regenerate.
+Pricing is either a low/high band (`in_low`/`in_high`/`out_low`/`out_high`, rendered
+as the `CLOUD · LOW` / `CLOUD · HIGH` pair) or a single published rate
+(`mode: flat` with `in`/`out`, rendered as one `CLOUD EQUIVALENT` stat plus a
+`SAVINGS vs CLOUD` stat) — Strata uses the flat form at $0.15 in / $0.47 out per 1M.
+Regenerated dashboards are picked up by the file provisioner within ~10 s of being
+copied into the CT; if a poll cycle is missed, `docker restart grafana` re-provisions.
+Pre-change copies for rollback live in `/vault/grafana/backup/`.
 
 ## License
 
