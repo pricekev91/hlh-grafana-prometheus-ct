@@ -57,7 +57,11 @@ PROFILES = {
         "uid": "hlh-ai-engine-strata",
         "host_ip": "192.168.1.15",
         "model": "Qwen3.8-Flash-Next-IQ3_S",
-        "pricing": {"in_low": 0.30, "in_high": 0.50, "out_low": 2.00, "out_high": 3.00},
+        # Published hosted-API rate for the Qwen 3.8 Flash family (Qwen3.8-Flash-Next
+        # equivalent): one rate, no low/high band. "mode": "flat" makes build_strata()
+        # render a single CLOUD EQUIVALENT panel + a SAVINGS vs CLOUD panel instead of
+        # the LOW/HIGH pair the llama.cpp profiles still use.
+        "pricing": {"mode": "flat", "in": 0.15, "out": 0.47},
         "power": {"busy_w": 350, "idle_w": 50, "note": "V100 + HX 370 (~320-380W busy / ~40-60W idle, VRM/fans/RAM/SSD incl.)"},
         "tags": ["strata", "v100", "qwen3.8-flash-next", "hlh", "prometheus", "nvidia-theme", "speculative-decoding", "cost", "moe"],
     },
@@ -449,18 +453,60 @@ def build_strata(profile_name):
     # ---------- Row 0: cost strip (4 x w6) — identical math to llama.cpp ----------
     inp = f"sum(increase(llamacpp:prompt_tokens_total{{{INST}}}[$__range])) + sum(increase(llamacpp:prompt_tokens_cached_total{{{INST}}}[$__range]))"
     out = f"sum(increase(llamacpp:tokens_predicted_total{{{INST}}}[$__range]))"
-    panels.append(cost_stat(1, f"CLOUD \u00b7 LOW (${PR['in_low']:.2f} in / ${PR['out_low']:.2f} out)", 0,
-        f"(({inp}) * {PR['in_low']} + ({out}) * {PR['out_low']}) / 1000000", XLGREEN, "cloud low",
-        f"What this range would cost on a low-tier {P['model']} host: "
-        f"${PR['in_low']:.2f} input / ${PR['out_low']:.2f} output per 1M tokens. Input = prompt + cached tokens.", w=6))
-    panels.append(cost_stat(2, f"CLOUD \u00b7 HIGH (${PR['in_high']:.2f} in / ${PR['out_high']:.2f} out)", 6,
-        f"(({inp}) * {PR['in_high']} + ({out}) * {PR['out_high']}) / 1000000", AMBER, "cloud high",
-        f"What this range would cost at the high end of {P['model']} pricing: "
-        f"${PR['in_high']:.2f} input / ${PR['out_high']:.2f} output per 1M tokens.", w=6))
+
+    # Flat (single published rate) vs the low/high band the llama.cpp profiles use.
+    flat = PR.get("mode") == "flat"
+    if flat:
+        CLOUD = f"(({inp}) * {PR['in']} + ({out}) * {PR['out']}) / 1000000"
+        panels.append(cost_stat(1, f"CLOUD EQUIVALENT (${PR['in']:.2f} in / ${PR['out']:.2f} out)", 0,
+            CLOUD, XLGREEN, "cloud equivalent",
+            f"What this range would have cost on the hosted {P['model']} API at published "
+            f"pricing: ${PR['in']:.2f} input / ${PR['out']:.2f} output per 1M tokens. "
+            f"Input = prompt + cached tokens.", w=6))
+    else:
+        panels.append(cost_stat(1, f"CLOUD \u00b7 LOW (${PR['in_low']:.2f} in / ${PR['out_low']:.2f} out)", 0,
+            f"(({inp}) * {PR['in_low']} + ({out}) * {PR['out_low']}) / 1000000", XLGREEN, "cloud low",
+            f"What this range would cost on a low-tier {P['model']} host: "
+            f"${PR['in_low']:.2f} input / ${PR['out_low']:.2f} output per 1M tokens. Input = prompt + cached tokens.", w=6))
+        panels.append(cost_stat(2, f"CLOUD \u00b7 HIGH (${PR['in_high']:.2f} in / ${PR['out_high']:.2f} out)", 6,
+            f"(({inp}) * {PR['in_high']} + ({out}) * {PR['out_high']}) / 1000000", AMBER, "cloud high",
+            f"What this range would cost at the high end of {P['model']} pricing: "
+            f"${PR['in_high']:.2f} input / ${PR['out_high']:.2f} output per 1M tokens.", w=6))
 
     BUSY_S = (f"((sum(increase(llamacpp:prompt_seconds_total{{{INST}}}[$__range])) or vector(0))"
               f" + (sum(increase(llamacpp:tokens_predicted_seconds_total{{{INST}}}[$__range])) or vector(0)))")
     ENERGY_W = f"(clamp(({BUSY_S}) / $__range_s, 0, 1) * {P_BUSY} + (1 - clamp(({BUSY_S}) / $__range_s, 0, 1)) * {P_IDLE})"
+    LOCAL = f"(({ENERGY_W}) / 1000) * ($__range_s / 3600) * {RATE}"
+
+    if flat:
+        # Slot 2 becomes the headline comparison: dollars saved vs the hosted API, and
+        # how much cheaper local is. clamp() keeps the % readable when the range has
+        # little/no traffic (cloud cost ~0 makes the ratio blow up).
+        panels.append({
+            "id": 34, "title": "SAVINGS vs CLOUD ($ saved / % cheaper)", "type": "stat", "datasource": ds(),
+            "gridPos": {"h": 3, "w": 6, "x": 6, "y": 0},
+            "fieldConfig": {"defaults": stat_defaults(GREEN, "currencyUSD", decimals=2), "overrides": [
+                {"matcher": {"id": "byName", "options": "saved $"}, "properties": [
+                    {"id": "unit", "value": "currencyUSD"}, {"id": "decimals", "value": 2},
+                    {"id": "color", "value": {"mode": "fixed", "fixedColor": GREEN}}]},
+                {"matcher": {"id": "byName", "options": "cheaper %"}, "properties": [
+                    {"id": "unit", "value": "percentunit"}, {"id": "decimals", "value": 1},
+                    {"id": "min", "value": -1}, {"id": "max", "value": 1},
+                    {"id": "color", "value": {"mode": "fixed", "fixedColor": AMBER}}]},
+            ]},
+            "options": {"colorMode": "value", "graphMode": "none", "justifyMode": "center",
+                        "orientation": "horizontal", "percentChangeColorMode": "standard",
+                        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False},
+                        "showPercentChange": False, "textMode": "value_and_name", "wideLayout": True},
+            "targets": [
+                q(f"{CLOUD} - ({LOCAL})", "saved $", "A"),
+                q(f"clamp(1 - ({LOCAL}) / clamp_min({CLOUD}, 0.000001), -1, 1)", "cheaper %", "B"),
+            ],
+            "description": (f"Hosted {P['model']} API cost (${PR['in']:.2f} in / ${PR['out']:.2f} out per 1M) "
+                            f"minus the local electricity cost beside it. Negative means the box's idle draw "
+                            f"cost more than the tokens would have on the API."),
+            "pluginVersion": "11.5.2",
+        })
 
     panels.append({
         "id": 3, "title": "LOCAL POWER \u00b7 DUTY-WEIGHTED (avg W)", "type": "stat", "datasource": ds(),
@@ -484,7 +530,7 @@ def build_strata(profile_name):
                     "orientation": "horizontal", "percentChangeColorMode": "standard",
                     "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False},
                     "showPercentChange": False, "textMode": "value_and_name", "wideLayout": True},
-        "targets": [q(f"(({ENERGY_W}) / 1000) * ($__range_s / 3600) * {RATE}", "cost $", "A")],
+        "targets": [q(LOCAL, "cost $", "A")],
         "description": (f"Electricity for the selected range at ${RATE}/kWh, using the duty-weighted "
                         f"average draw shown beside it."),
         "pluginVersion": "11.5.2",
@@ -701,7 +747,8 @@ def build_strata(profile_name):
         "uid": P["uid"],
         "description": (f"{P['title']} \u2014 {P['model']} on Strata ({P['host_ip']}:80, instance {P['instance']}). "
                         f"DGX Spark layout + NVIDIA theme; cost strip = {P['model']} cloud pricing "
-                        f"(${PR['in_low']:.2f}-{PR['in_high']:.2f} in / ${PR['out_low']:.2f}-${PR['out_high']:.2f} out per M) "
+                        + (f"(${PR['in']:.2f} in / ${PR['out']:.2f} out per M)" if flat
+                           else f"(${PR['in_low']:.2f}-{PR['in_high']:.2f} in / ${PR['out_low']:.2f}-${PR['out_high']:.2f} out per M)") + " "
                         f"vs local power/energy (duty-weighted, ~{P_BUSY}W busy / ~{P_IDLE}W idle, ${RATE}/kWh). "
                         f"Scrapes /metrics/prometheus (llamacpp:* names, job strata) + /metrics?format=prometheus "
                         f"(vllm:*/strata:* telemetry, job strata-vllm). Host rows follow $host_instance "
